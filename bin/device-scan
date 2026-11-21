@@ -1,0 +1,280 @@
+#!/bin/bash
+
+# Lists the connected USB devices that may need software, for the Device Guide
+# panel. Runs as the logged-in user, reads sysfs, and changes nothing.
+#
+# Usage: device-scan [package...]
+#
+# Prints tab-separated records, one per line:
+#   D <key> <vendor> <product> <roles> <ipp> <queue> <name>
+#       a device; roles is a comma list (printer, scanner, camera, iphone,
+#       smartcard, serial, displaylink, fingerprint, unknown); ipp is 1 when it
+#       prints over IPP-USB; queue is 1 when CUPS already has a queue for it
+#   P <package>   a package from the arguments that is installed
+#   G uucp        the user is in the uucp group
+#   S pcscd       the PC/SC socket is enabled
+#   A apple       the machine is an Apple Silicon laptop (it has Touch ID)
+#
+# Everything a device says about itself (its name, its serial) is untrusted: the
+# name is reduced to printable ASCII and cut short, and the serial never leaves
+# this script. The whole output is capped, so the shell never reads more than
+# a fixed amount from it.
+
+set -uo pipefail
+
+readonly usb_devices_path="${DEVICE_GUIDE_USB_PATH:-/sys/bus/usb/devices}"
+readonly device_tree_compatible="${DEVICE_GUIDE_DT_COMPATIBLE:-/proc/device-tree/compatible}"
+readonly socket_link="${DEVICE_GUIDE_PCSCD_LINK:-/etc/systemd/system/sockets.target.wants/pcscd.socket}"
+readonly power_supply_path="${DEVICE_GUIDE_POWER_SUPPLY_PATH:-/sys/class/power_supply}"
+readonly output_limit=65536
+readonly device_limit=128
+
+# Vendors whose printers carry a scanner on a vendor-specific interface:
+# Epson, Canon, Brother.
+readonly mfp_scanner_vendors=" 04b8 04a9 04f9 "
+# Vendors of standalone scanners: Epson, Canon, Brother, Fujitsu/PFU, Plustek,
+# Avision, Visioneer, Microtek.
+readonly scanner_vendors=" 04b8 04a9 04f9 04c5 07b3 0638 04a7 05da "
+# USB-serial bridge chips: FTDI, WCH (CH340), Silicon Labs (CP210x), Prolific.
+readonly serial_vendors=" 0403 1a86 10c4 067b "
+# Fingerprint reader vendors that libfprint drives from userspace.
+readonly fingerprint_vendors=" 27c6 138a 06cb 08ff 1c7a 147e "
+
+# Reads one sysfs attribute, at most 256 bytes of it, as a single line.
+read_attr() {
+  local value=""
+  if [[ -f $1 && -r $1 ]]; then
+    value=$(head -c 256 -- "$1" 2>/dev/null | head -n 1)
+  fi
+  printf '%s' "$value"
+}
+
+# A device's name as the panel may show it: printable ASCII, no tabs, single
+# spaces, at most 60 characters.
+clean_name() {
+  printf '%s' "$1" | LC_ALL=C tr -c ' -~' ' ' | tr -s ' ' | sed 's/^ //; s/ $//' | head -c 60
+}
+
+# The interfaces a device exposes, as "class/subclass/protocol driver name".
+# An interface claimed through usbfs is an app using the device right now, not
+# a kernel driver.
+interfaces() {
+  local dev=$1 intf driver name
+  for intf in "$dev"/"${dev##*/}":*; do
+    [[ -f $intf/bInterfaceClass ]] || continue
+    driver=-
+    if [[ -e $intf/driver ]]; then
+      driver=$(readlink -f -- "$intf/driver")
+      driver=${driver##*/}
+      [[ $driver == "usbfs" ]] && driver=-
+    fi
+    name=$(read_attr "$intf/interface" | LC_ALL=C tr -c 'A-Za-z0-9' '_' | head -c 32)
+    printf '%s/%s/%s %s %s\n' \
+      "$(read_attr "$intf/bInterfaceClass")" \
+      "$(read_attr "$intf/bInterfaceSubClass")" \
+      "$(read_attr "$intf/bInterfaceProtocol")" \
+      "$driver" \
+      "${name:--}"
+  done
+}
+
+# Roles, one per line, plus "ipp" when the device speaks IPP over USB.
+roles_of() {
+  local dev=$1 vendor=$2 product=$3
+  local class driver name product_name
+  local printer=0 ipp=0 vendor_specific=0 ptp=0 mtp=0 smartcard=0 serial=0 usbmux=0
+  local hid=0 network=0 bound=0 counted=0
+
+  while read -r class driver name; do
+    [[ -n $class ]] || continue
+    # A USB-C Billboard only describes a port's alternate modes, and ADB is
+    # what a phone offers with USB debugging on: neither needs anything.
+    [[ $class == 11/* || $class == ff/42/01 ]] && continue
+
+    counted=1
+    [[ $driver != "-" ]] && bound=1
+    [[ $name == "MTP" ]] && mtp=1
+
+    case $class in
+    07/*)
+      printer=1
+      [[ $class == 07/01/04 ]] && ipp=1
+      ;;
+    06/*) ptp=1 ;;
+    0b/*) smartcard=1 ;;
+    03/*) [[ $driver != "-" ]] && hid=1 ;;
+    02/02/*) serial=1 ;;
+    02/0d/* | 02/0e/*) network=1 ;;
+    ff/fe/02) usbmux=1 ;;
+    ff/*) vendor_specific=1 ;;
+    esac
+  done < <(interfaces "$dev" | sort -u)
+
+  ((counted)) || return 0
+
+  if ((printer)); then
+    echo printer
+    if [[ $mfp_scanner_vendors == *" $vendor "* ]] && ((vendor_specific || ipp)); then
+      echo scanner
+    fi
+    ((ipp)) && echo ipp
+    return 0
+  fi
+
+  # iPhones and iPads are Apple's 12xx products; a Mac's T2 bridge also speaks
+  # usbmux and is not one.
+  if ((usbmux)) && [[ $vendor == "05ac" && $product == 12* ]]; then
+    echo iphone
+    return 0
+  fi
+
+  # Android phones in file-transfer mode already work through gvfs-mtp.
+  ((mtp)) && return 0
+
+  if ((ptp)); then
+    echo camera
+    return 0
+  fi
+
+  # A security key that is also a smart card types and does FIDO over HID
+  # already; only a plain reader needs the PC/SC daemon.
+  if ((smartcard && !hid)); then
+    echo smartcard
+    return 0
+  fi
+
+  # A cellular modem has a serial port next to its network interface, and
+  # ModemManager drives it.
+  if ((!network)) && { ((serial)) || [[ $serial_vendors == *" $vendor "* ]]; }; then
+    echo serial
+    return 0
+  fi
+
+  if [[ $vendor == "17e9" ]]; then
+    echo displaylink
+    return 0
+  fi
+
+  product_name=$(read_attr "$dev/product")
+  product_name=${product_name,,}
+  if ((!bound)) && [[ $fingerprint_vendors == *" $vendor "* || $product_name == *fingerprint* || $product_name == *biometric* || $product_name == *elan:arm-m4* || $product_name == "fpc "* ]]; then
+    echo fingerprint
+    return 0
+  fi
+
+  if ((vendor_specific && !bound)) && [[ $scanner_vendors == *" $vendor "* ]]; then
+    echo scanner
+    return 0
+  fi
+
+  ((bound)) || echo unknown
+}
+
+# Whether CUPS has a queue for this printer. The CUPS usb backend writes the
+# serial into the queue URI; it must match whole, so X33 is not taken for X33Q.
+has_queue() {
+  local serial=$1 line rest
+  if ((!cups_read)); then
+    cups_read=1
+    if command -v lpstat >/dev/null 2>&1; then
+      cups_queues=$(timeout 3 lpstat -v 2>/dev/null | head -c 65536)
+    fi
+  fi
+  [[ -n $cups_queues ]] || return 1
+  if [[ -z $serial ]]; then
+    [[ $cups_queues == *"usb://"* ]]
+    return
+  fi
+  while IFS= read -r line; do
+    [[ $line == *"serial=$serial"* ]] || continue
+    rest=${line#*"serial=$serial"}
+    [[ -z $rest || $rest == [\&?[:space:]]* ]] && return 0
+  done <<<"$cups_queues"
+  return 1
+}
+
+describe() {
+  local dev=$1 vendor product device_class serial name role roles="" ipp=0 queue=0 printer=0
+
+  vendor=$(read_attr "$dev/idVendor")
+  product=$(read_attr "$dev/idProduct")
+  [[ $vendor =~ ^[0-9a-f]{4}$ && $product =~ ^[0-9a-f]{4}$ ]] || return 0
+
+  # Hubs and USB-C Billboard devices carry nothing to set up.
+  device_class=$(read_attr "$dev/bDeviceClass")
+  [[ $device_class == "09" || $device_class == "11" ]] && return 0
+
+  while IFS= read -r role; do
+    case $role in
+    "") ;;
+    ipp) ipp=1 ;;
+    *)
+      roles+=${roles:+,}$role
+      [[ $role == "printer" ]] && printer=1
+      ;;
+    esac
+  done < <(roles_of "$dev" "$vendor" "$product")
+
+  [[ -n $roles ]] || return 0
+
+  if ((printer)); then
+    serial=$(read_attr "$dev/serial")
+    has_queue "$serial" && queue=1
+  fi
+
+  name=$(clean_name "$(read_attr "$dev/manufacturer") $(read_attr "$dev/product")")
+  [[ -n $name ]] || name="USB device $vendor:$product"
+
+  printf 'D\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$vendor:$product:${dev##*/}" "$vendor" "$product" "$roles" "$ipp" "$queue" "$name"
+}
+
+has_battery() {
+  local supply
+  for supply in "$power_supply_path"/*; do
+    [[ $(read_attr "$supply/type") == "Battery" ]] && return 0
+  done
+  return 1
+}
+
+scan() {
+  local dev count=0 pkg packages=()
+
+  # CUPS is asked only once, and only when a printer is connected.
+  cups_read=0
+  cups_queues=""
+
+  for dev in "$usb_devices_path"/*; do
+    # Interfaces (1-1:1.0) sit beside the devices in the bus directory.
+    [[ ${dev##*/} == *:* ]] && continue
+    [[ -f $dev/idVendor ]] || continue
+    ((count++ < device_limit)) || break
+    describe "$dev"
+  done
+
+  # Only package names the panel's guides use reach pacman, as plain arguments.
+  for pkg in "$@"; do
+    [[ $pkg =~ ^[a-z0-9][a-z0-9@._+-]{0,63}$ ]] && packages+=("$pkg")
+  done
+  if ((${#packages[@]})); then
+    timeout 5 pacman -Qq -- "${packages[@]}" 2>/dev/null | head -n 256 | while IFS= read -r pkg; do
+      [[ $pkg =~ ^[a-z0-9][a-z0-9@._+-]{0,63}$ ]] && printf 'P\t%s\n' "$pkg"
+    done
+  fi
+
+  local groups compatible
+  groups=" $(id -nG 2>/dev/null | head -c 4096) "
+  [[ $groups == *" uucp "* ]] && printf 'G\tuucp\n'
+
+
+  [[ -e $socket_link ]] && printf 'S\tpcscd\n'
+
+  if [[ -f $device_tree_compatible ]]; then
+    compatible=$(head -c 256 -- "$device_tree_compatible" 2>/dev/null | tr '\0' '\n')
+    if [[ $'\n'$compatible == *$'\n'apple,* ]] && has_battery; then
+      printf 'A\tapple\n'
+    fi
+  fi
+}
+
+scan "$@" | head -c "$output_limit"

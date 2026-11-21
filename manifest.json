@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.avillagran.device-guide",
+  "name": "Device Guide",
+  "version": "0.1.0",
+  "author": "Andrés Villagrán",
+  "license": "MIT",
+  "description": "Notices USB devices that need software (printers, scanners, cameras, phones, card readers) and guides you through getting them working.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Device Guide",
+    "description": "Connected devices that need software, and a guide for each kind of device.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
